@@ -3,8 +3,12 @@ package httpx
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 )
+
+// ErrPaginationLoop is returned when a server repeats a next link.
+var ErrPaginationLoop = errors.New("httpx: pagination loop: next link repeated")
 
 // Paginate yields every item of a collection, following Graph
 // (@odata.nextLink) and SharePoint (odata.nextLink, d.__next) next links. It
@@ -14,6 +18,7 @@ func Paginate[T any](ctx context.Context, d Doer, req *Request) iter.Seq2[T, err
 	return func(yield func(T, error) bool) {
 		var zero T
 		cur := req.clone()
+		seen := map[string]struct{}{}
 		for {
 			if err := ctx.Err(); err != nil {
 				yield(zero, err)
@@ -37,6 +42,11 @@ func Paginate[T any](ctx context.Context, d Doer, req *Request) iter.Seq2[T, err
 			if next == "" {
 				return
 			}
+			if _, dup := seen[next]; dup {
+				yield(zero, ErrPaginationLoop)
+				return
+			}
+			seen[next] = struct{}{}
 			n := cur.clone()
 			n.Path, n.Query = next, nil
 			cur = n

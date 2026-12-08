@@ -1,9 +1,17 @@
 .DEFAULT_GOAL := build
 
-.PHONY: doc build fmt fmt-check vet test race cover tidy check clean
+.PHONY: doc doc-local build fmt fmt-check vet test race cover tidy check clean
 
+DOC_URL := https://pkg.go.dev/github.com/14096/gopoint
+PKG ?= ./httpx
+
+# Open the published API reference.
 doc:
-	go run golang.org/x/pkgsite/cmd/pkgsite@latest -http=localhost:8080
+	@open $(DOC_URL) 2>/dev/null || xdg-open $(DOC_URL) 2>/dev/null || echo $(DOC_URL)
+
+# Print the API reference of a local package: make doc-local PKG=./graph/sites
+doc-local:
+	go doc -all $(PKG)
 
 build:
 	go build ./...

@@ -67,7 +67,7 @@ func TestForeignHostRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = c.Do(context.Background(), NewRequest("GET", "https://evil.example/x"))
-	if err == nil || !strings.Contains(err.Error(), "foreign host") {
+	if err == nil || !strings.Contains(err.Error(), "foreign origin") {
 		t.Fatal(err)
 	}
 }

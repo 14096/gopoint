@@ -126,6 +126,9 @@ type Response struct {
 	Status int
 	Header http.Header
 	Body   []byte
+	// Stream is set instead of Body by Client.DoStream on success; the
+	// caller must close it.
+	Stream io.ReadCloser
 }
 
 // ETag returns the ETag response header, or "".
@@ -133,6 +136,13 @@ func (r *Response) ETag() string { return r.Header.Get("ETag") }
 
 // JSON decodes the body into out. Empty bodies are ignored.
 func (r *Response) JSON(out any) error {
+	if r.Stream != nil {
+		defer r.Stream.Close()
+		if out == nil {
+			return nil
+		}
+		return json.NewDecoder(r.Stream).Decode(out)
+	}
 	if out == nil || len(r.Body) == 0 {
 		return nil
 	}

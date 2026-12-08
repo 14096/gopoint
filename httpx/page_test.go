@@ -56,8 +56,10 @@ func TestPaginateSharePointVerbose(t *testing.T) {
 
 func TestPaginateCancel(t *testing.T) {
 	var srv *httptest.Server
+	var calls int
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"value":[{"N":1}],"odata.nextLink":"%s/api/c"}`, srv.URL)
+		calls++
+		fmt.Fprintf(w, `{"value":[{"N":1}],"odata.nextLink":"%s/api/c?p=%d"}`, srv.URL, calls)
 	}))
 	defer srv.Close()
 	c, err := New(Config{BaseURL: srv.URL + "/api"})
@@ -76,5 +78,18 @@ func TestPaginateCancel(t *testing.T) {
 	}
 	if !errors.Is(last, context.Canceled) {
 		t.Fatal(last)
+	}
+}
+
+func TestPaginateLoopDetected(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"value":[{"N":1}],"odata.nextLink":"%s/api/c"}`, srv.URL)
+	}))
+	defer srv.Close()
+	c, _ := New(Config{BaseURL: srv.URL + "/api"})
+	_, err := Collect[item](context.Background(), c, NewRequest("GET", "c"))
+	if !errors.Is(err, ErrPaginationLoop) {
+		t.Fatal(err)
 	}
 }

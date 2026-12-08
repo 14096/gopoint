@@ -15,8 +15,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
+
+// ErrResponseTooLarge is returned when a response body exceeds
+// Config.MaxResponseBytes. Use Client.DoStream for large downloads.
+var ErrResponseTooLarge = errors.New("httpx: response body exceeds MaxResponseBytes")
 
 // Doer is the minimal interface resource services depend on.
 type Doer interface {
@@ -27,7 +32,9 @@ type Doer interface {
 type Config struct {
 	// BaseURL is prepended to relative request paths.
 	BaseURL string
-	// HTTPClient defaults to a client with a 100s timeout.
+	// HTTPClient defaults to a client with dial, TLS and response-header
+	// timeouts but no overall timeout, so large transfers are bounded by the
+	// request context instead.
 	HTTPClient *http.Client
 	// Token returns a bearer token; nil disables authentication.
 	Token func(ctx context.Context) (string, error)
@@ -43,10 +50,22 @@ type Config struct {
 	// MinBackoff/MaxBackoff bound the exponential backoff (default 500ms/30s).
 	MinBackoff time.Duration
 	MaxBackoff time.Duration
-	// ShouldRetry overrides the default retry decision (429/503/504 and
-	// transient network errors on idempotent methods). It receives the
-	// default decision; resp is nil when err is set. MaxAttempts still applies.
+	// MaxRetryAfter is the longest server-requested Retry-After the client
+	// will wait for; a longer one fails the call with the original error
+	// instead (default 2m). Use Error.RetryAfter to schedule it yourself.
+	MaxRetryAfter time.Duration
+	// MaxResponseBytes bounds buffered response bodies in Do; larger ones
+	// fail with ErrResponseTooLarge. 0 means unlimited. DoStream is not
+	// affected.
+	MaxResponseBytes int64
+	// ShouldRetry overrides the default retry decision: 429 and 503 on any
+	// method, 504 and transient network errors on idempotent methods only.
+	// It receives the default decision; resp is nil when err is set.
+	// MaxAttempts still applies.
 	ShouldRetry func(req *Request, resp *Response, err error, def bool) bool
+	// OnRetry, if set, is called before each retry sleep, which makes
+	// individual attempts observable (metrics, tracing).
+	OnRetry func(req *Request, attempt int, wait time.Duration, err error)
 	// Middleware wraps Do, outermost first. It sees the whole call, retries
 	// included; use a custom HTTPClient.Transport for per-attempt hooks.
 	Middleware []Middleware
@@ -75,7 +94,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("httpx: invalid BaseURL: %w", err)
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 100 * time.Second}
+		cfg.HTTPClient = &http.Client{Transport: defaultTransport()}
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = 4
@@ -86,22 +105,32 @@ func New(cfg Config) (*Client, error) {
 	if cfg.MaxBackoff <= 0 {
 		cfg.MaxBackoff = 30 * time.Second
 	}
+	if cfg.MaxRetryAfter <= 0 {
+		cfg.MaxRetryAfter = 2 * time.Minute
+	}
 	if cfg.UserAgent == "" {
-		cfg.UserAgent = "github.com/14096/gopoint"
+		cfg.UserAgent = "gopoint"
+	}
+	cfg.Header = cfg.Header.Clone()
+	if cfg.Header == nil {
+		cfg.Header = http.Header{}
 	}
 	if cfg.Header.Get("Accept") == "" {
-		cfg.Header = cfg.Header.Clone()
-		if cfg.Header == nil {
-			cfg.Header = http.Header{}
-		}
 		cfg.Header.Set("Accept", "application/json")
 	}
+	cfg.Middleware = slices.Clone(cfg.Middleware)
 	c := &Client{cfg: cfg, base: base, sleep: sleepCtx}
-	c.do = c.send
+	c.do = func(ctx context.Context, req *Request) (*Response, error) { return c.send(ctx, req, false) }
 	for i := len(cfg.Middleware) - 1; i >= 0; i-- {
 		c.do = cfg.Middleware[i](c.do)
 	}
 	return c, nil
+}
+
+func defaultTransport() http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = 100 * time.Second
+	return t
 }
 
 // BaseURL returns the configured base URL.
@@ -125,8 +154,8 @@ func (c *Client) resolve(r *Request) (string, error) {
 		if u, err = url.Parse(r.Path); err != nil {
 			return "", err
 		}
-		if !r.NoAuth && c.cfg.Token != nil && !strings.EqualFold(u.Host, c.base.Host) {
-			return "", fmt.Errorf("httpx: refusing to send credentials to foreign host %q", u.Host)
+		if !r.NoAuth && c.cfg.Token != nil && !c.sameOrigin(u) {
+			return "", fmt.Errorf("httpx: refusing to send credentials to foreign origin %q", u.Scheme+"://"+u.Host)
 		}
 	} else {
 		p := r.Path
@@ -146,6 +175,26 @@ func (c *Client) resolve(r *Request) (string, error) {
 	return u.String(), nil
 }
 
+// sameOrigin reports whether u has the base URL's scheme and host, ignoring
+// case and default ports, so credentials are never sent to another host or
+// downgraded to another scheme.
+func (c *Client) sameOrigin(u *url.URL) bool {
+	return strings.EqualFold(u.Scheme, c.base.Scheme) && hostPort(u) == hostPort(c.base)
+}
+
+func hostPort(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return strings.ToLower(u.Hostname()) + ":" + port
+}
+
 // encodeQuery encodes like url.Values.Encode but keeps '$' and ',' readable.
 func encodeQuery(q url.Values) string {
 	return queryUnescaper.Replace(q.Encode())
@@ -158,7 +207,15 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 	return c.do(ctx, req)
 }
 
-func (c *Client) send(ctx context.Context, req *Request) (*Response, error) {
+// DoStream is like Do but on success leaves the body unread in
+// Response.Stream; the caller must close it. Retries and error mapping apply
+// until a 2xx response is received. Middleware and MaxResponseBytes are not
+// applied.
+func (c *Client) DoStream(ctx context.Context, req *Request) (*Response, error) {
+	return c.send(ctx, req, true)
+}
+
+func (c *Client) send(ctx context.Context, req *Request, stream bool) (*Response, error) {
 	if req.err != nil {
 		return nil, req.err
 	}
@@ -168,13 +225,12 @@ func (c *Client) send(ctx context.Context, req *Request) (*Response, error) {
 	}
 	var lastErr error
 	for attempt := 1; ; attempt++ {
-		resp, err := c.once(ctx, req, target)
+		resp, err := c.once(ctx, req, target, stream)
 		var wait time.Duration
 		retry := false
 		switch {
 		case err != nil:
-			var ne net.Error
-			retry = ctx.Err() == nil && errors.As(err, &ne) && idempotent(req.Method)
+			retry = ctx.Err() == nil && transient(err) && idempotent(req.Method)
 			lastErr = err
 		case resp.Status >= 200 && resp.Status < 300:
 			return resp, nil
@@ -192,11 +248,14 @@ func (c *Client) send(ctx context.Context, req *Request) (*Response, error) {
 		if c.cfg.ShouldRetry != nil {
 			retry = c.cfg.ShouldRetry(req, resp, err, retry)
 		}
-		if !retry || attempt >= c.cfg.MaxAttempts {
+		if !retry || attempt >= c.cfg.MaxAttempts || wait > c.cfg.MaxRetryAfter {
 			return nil, lastErr
 		}
 		if wait <= 0 {
 			wait = c.backoff(attempt)
+		}
+		if c.cfg.OnRetry != nil {
+			c.cfg.OnRetry(req, attempt, wait, lastErr)
 		}
 		if c.cfg.Logger != nil {
 			c.cfg.Logger.Debug("httpx retry", "attempt", attempt, "wait", wait, "err", lastErr)
@@ -207,7 +266,15 @@ func (c *Client) send(ctx context.Context, req *Request) (*Response, error) {
 	}
 }
 
-func (c *Client) once(ctx context.Context, req *Request, target string) (*Response, error) {
+// transient reports whether err is a connection-level failure worth retrying.
+func transient(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}
+
+func (c *Client) once(ctx context.Context, req *Request, target string, stream bool) (*Response, error) {
 	var body io.Reader
 	if req.Body != nil {
 		body = bytes.NewReader(req.Body)
@@ -243,10 +310,24 @@ func (c *Client) once(ctx context.Context, req *Request, target string) (*Respon
 	if err != nil {
 		return nil, err
 	}
+	if stream && res.StatusCode >= 200 && res.StatusCode < 300 {
+		return &Response{Status: res.StatusCode, Header: res.Header, Stream: res.Body}, nil
+	}
 	defer res.Body.Close()
-	b, err := io.ReadAll(res.Body)
+	limit := c.cfg.MaxResponseBytes
+	if limit <= 0 || res.StatusCode >= 300 || stream {
+		limit = 0
+	}
+	var rd io.Reader = res.Body
+	if limit > 0 {
+		rd = io.LimitReader(res.Body, limit+1)
+	}
+	b, err := io.ReadAll(rd)
 	if err != nil {
 		return nil, err
+	}
+	if limit > 0 && int64(len(b)) > limit {
+		return nil, ErrResponseTooLarge
 	}
 	return &Response{Status: res.StatusCode, Header: res.Header, Body: b}, nil
 }
@@ -259,13 +340,18 @@ func idempotent(m string) bool {
 	return false
 }
 
+const maxRetryAfterSecs = 365 * 24 * 3600
+
 func retryAfter(h http.Header) time.Duration {
 	v := h.Get("Retry-After")
 	if v == "" {
 		return 0
 	}
 	if n, err := strconv.Atoi(v); err == nil {
-		return time.Duration(n) * time.Second
+		if n < 0 {
+			return 0
+		}
+		return time.Duration(min(n, maxRetryAfterSecs)) * time.Second
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		if d := time.Until(t); d > 0 {
@@ -370,4 +456,20 @@ func Get[T any](ctx context.Context, d Doer, path string, opts ...Option) (T, er
 // Post sends body as JSON through d and returns the decoded response as T.
 func Post[T any](ctx context.Context, d Doer, path string, body any, opts ...Option) (T, error) {
 	return Call[T](ctx, d, http.MethodPost, path, body, opts...)
+}
+
+// Put sends body as JSON in a PUT request through d and returns the decoded response as T.
+func Put[T any](ctx context.Context, d Doer, path string, body any, opts ...Option) (T, error) {
+	return Call[T](ctx, d, http.MethodPut, path, body, opts...)
+}
+
+// Patch sends body as JSON in a PATCH request through d and returns the decoded response as T.
+func Patch[T any](ctx context.Context, d Doer, path string, body any, opts ...Option) (T, error) {
+	return Call[T](ctx, d, http.MethodPatch, path, body, opts...)
+}
+
+// Delete sends a DELETE request through d.
+func Delete(ctx context.Context, d Doer, path string, opts ...Option) error {
+	_, err := d.Do(ctx, NewRequest(http.MethodDelete, path).Apply(opts...))
+	return err
 }

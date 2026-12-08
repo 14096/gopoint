@@ -11,6 +11,7 @@ import (
 func Delta[T any](ctx context.Context, d Doer, req *Request) ([]T, string, error) {
 	var out []T
 	cur := req.clone()
+	seen := map[string]struct{}{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
@@ -31,6 +32,10 @@ func Delta[T any](ctx context.Context, d Doer, req *Request) ([]T, string, error
 		if p.Next == "" {
 			return out, p.Delta, nil
 		}
+		if _, dup := seen[p.Next]; dup {
+			return nil, "", ErrPaginationLoop
+		}
+		seen[p.Next] = struct{}{}
 		n := cur.clone()
 		n.Path, n.Query = p.Next, nil
 		cur = n

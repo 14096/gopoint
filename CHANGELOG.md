@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.0.1-beta4] - 2026-12-08
+
+### Added
+
+- `httpx`: `Client.DoStream` and `Response.Stream` for streaming downloads; `Config.MaxResponseBytes` and `ErrResponseTooLarge`.
+- `httpx`: `Config.MaxRetryAfter`, `Config.OnRetry` and `Error.RetryAfter`.
+- `httpx`: generic `Put[T]`, `Patch[T]` and `Delete`.
+- `httpx`: `StatusOf`, `IsUnauthorized`, `IsForbidden`, `IsConflict`, `IsPreconditionFailed` and `IsThrottled`.
+- `httpx`: `ErrPaginationLoop`, returned by `Paginate` and `Delta` when a server repeats a next link.
+
+### Changed
+
+- `httpx`: credentials are only sent to the same origin (scheme and host, ignoring case and default ports); an http downgrade is refused.
+- `httpx`: the default HTTP client uses transport timeouts instead of a flat 100s `Timeout`.
+- `httpx`: a `Retry-After` longer than `MaxRetryAfter` (default 2m) fails the call instead of sleeping; negative values are ignored.
+- `httpx`: network retries also cover EOF, unexpected EOF, connection reset and broken pipe.
+- `httpx`: `Error.Raw` is truncated to 64KB; `RateLimit-Reset` also accepts an HTTP date.
+- `httpx`: `Config.Header` and `Config.Middleware` are copied; the default `UserAgent` is `gopoint`.
+
 ## [0.0.1-beta3] - 2026-11-26
 
 ### Added

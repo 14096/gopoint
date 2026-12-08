@@ -41,5 +41,10 @@ func parseRateLimit(h http.Header) (rl RateLimit, ok bool) {
 	var secs int
 	secs, c = num("RateLimit-Reset")
 	rl.Reset = time.Duration(secs) * time.Second
+	if !c {
+		if t, err := http.ParseTime(h.Get("RateLimit-Reset")); err == nil {
+			rl.Reset, c = max(time.Until(t), 0), true
+		}
+	}
 	return rl, a || b || c
 }
